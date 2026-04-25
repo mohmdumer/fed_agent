@@ -1,0 +1,35 @@
+# Dataset files
+data/
+*.csv
+*.zip
+
+# Checkpoints and logs
+checkpoints/
+logs/
+
+# Temporary files
+*.pyc
+__pycache__/
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Extra files
+demo_notebook.ipynb
+COMPLETION.txt
+MODULE_INVENTORY.txt
+PROJECT_SUMMARY.txt
+project_checklist.txt
