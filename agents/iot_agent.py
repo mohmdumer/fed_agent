@@ -400,52 +400,46 @@ class IoTAgent:
     
     def local_train(
         self,
-        X_train: np.ndarray,
-        y_train: np.ndarray,
+        X_train: np.ndarray = None,
+        y_train: np.ndarray = None,
+        train_loader = None,
         epochs: int = None,
         batch_size: int = None,
         verbose: bool = True,
     ) -> Dict[str, Any]:
-        """
-        Local training on agent's data.
-        
-        Trains tool selector model and optionally tools.
-        
-        Args:
-            X_train: Training features
-            y_train: Training labels (raw class labels)
-            epochs: Number of epochs (default from config)
-            batch_size: Batch size (default from config)
-            verbose: Whether to print progress
-        
-        Returns:
-            Training results
-        """
         if epochs is None:
             epochs = config.local_epochs
         if batch_size is None:
             batch_size = config.batch_size
-        
-        self.X_train = X_train
-        self.y_train = y_train
-        
-        # Generate tool labels
-        self.y_train_tools = generate_tool_labels_for_data(y_train, verbose=False)
-        
-        # Train tool selector model
+            
+        if train_loader is None:
+            if X_train is None or y_train is None:
+                raise ValueError("Must provide either train_loader or both X_train and y_train")
+            self.X_train = X_train
+            self.y_train = y_train
+            
+            from torch.utils.data import TensorDataset, DataLoader
+            import torch
+            train_dataset = TensorDataset(
+                torch.from_numpy(X_train).float(),
+                torch.from_numpy(y_train).long(),
+            )
+            train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+            num_samples = len(X_train)
+        else:
+            num_samples = len(train_loader.dataset)
+            
         if verbose:
-            print(f"\nAgent {self.agent_id}: Training tool selector on {len(X_train)} samples...")
-        
+            print(f"\nAgent {self.agent_id}: Training tool selector on {num_samples} samples...")
+            
         train_results = self.trainer.train(
-            X_train, self.y_train_tools,
-            X_val=None, y_val=None,
+            train_loader=train_loader,
+            val_loader=None,
             epochs=epochs,
-            batch_size=batch_size,
             verbose=verbose,
         )
         
         self.local_training_history.append(train_results)
-        
         return train_results
     
     def get_model_weights(self) -> Dict[str, np.ndarray]:

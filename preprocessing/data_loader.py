@@ -13,6 +13,9 @@ import logging
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_SPLITS_DIR = str(_PROJECT_ROOT / 'data' / 'Splits' / 'by_device')
+
 class DeviceDataset(Dataset):
     """PyTorch Dataset for a single device split."""
     def __init__(self, features: np.ndarray, labels: np.ndarray):
@@ -42,12 +45,16 @@ def _discover_global_label_mapping(splits_dir: Path, label_candidates: List[str]
 
 def get_client_dataloaders(
     client_id: str, 
-    splits_dir: str = 'data/splits/', 
+    splits_dir: str = None, 
     batch_size: int = 32,
     label_mapping: Optional[Dict[str, int]] = None,
-    label_candidates: List[str] = None
+    label_candidates: List[str] = None,
+    max_train_rows: int = None,
+    max_test_rows: int = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """Loads train, val, and test dataloaders for a given client_id."""
+    if splits_dir is None:
+        splits_dir = _DEFAULT_SPLITS_DIR
     if label_candidates is None:
         label_candidates = ['label', 'class', 'target', 'attack']
         
@@ -60,8 +67,14 @@ def get_client_dataloaders(
         file_path = client_dir / split
         if not file_path.exists():
              raise FileNotFoundError(f"Missing {split} for {client_id}")
+        
+        # Determine row limit for this split
+        if split == 'train.csv':
+            nrows = max_train_rows
+        else:
+            nrows = max_test_rows
             
-        df = pd.read_csv(file_path)
+        df = pd.read_csv(file_path, nrows=nrows)
         label_col = next((col for col in df.columns if col in label_candidates), None)
         
         if label_col is None:
@@ -87,8 +100,10 @@ def get_client_dataloaders(
         
     return tuple(loaders) # (train, val, test)
 
-def get_num_features(splits_dir: str = 'data/splits/', label_candidates: List[str] = None) -> int:
+def get_num_features(splits_dir: str = None, label_candidates: List[str] = None) -> int:
     """Helper to detect feature count directly from the first found data split."""
+    if splits_dir is None:
+        splits_dir = _DEFAULT_SPLITS_DIR
     if label_candidates is None:
         label_candidates = ['label', 'class', 'target', 'attack']
         
@@ -101,8 +116,10 @@ def get_num_features(splits_dir: str = 'data/splits/', label_candidates: List[st
     label_col = next((c for c in df.columns if c in label_candidates), None)
     return len(df.columns) - (1 if label_col else 0)
 
-def load_all_client_splits(splits_dir: str = 'data/splits/') -> List[str]:
+def load_all_client_splits(splits_dir: str = None) -> List[str]:
     """Returns a list of all client_ids available in the splits directory."""
+    if splits_dir is None:
+        splits_dir = _DEFAULT_SPLITS_DIR
     splits_path = Path(splits_dir)
     if not splits_path.exists():
         return []

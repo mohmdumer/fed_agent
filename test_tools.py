@@ -21,9 +21,9 @@ def check_tool_labels():
     
     counts = df['tool_label'].value_counts()
     if len(counts) == 1:
-        print("❌ Red flag: Only one tool dominating")
+        print("[FAIL] Red flag: Only one tool dominating")
     else:
-        print("✔ Distribution makes sense")
+        print("[PASS] Distribution makes sense")
 
 def test_tools():
     print("\n--- PHASE 2: TOOL TESTING ---")

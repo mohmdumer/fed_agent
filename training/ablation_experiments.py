@@ -21,7 +21,12 @@ import csv
 import json
 from dataclasses import dataclass
 from pathlib import Path
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from typing import Any, Dict, List, Optional
+
 
 import numpy as np
 import torch
@@ -110,60 +115,44 @@ def get_variant_specs() -> List[VariantSpec]:
     ]
 
 
-def ensure_tools_trained(
-    X_train: np.ndarray,
-    y_train: np.ndarray,
-    X_test: np.ndarray,
-    y_test: np.ndarray,
-) -> None:
-    """Train tools once if saved tool checkpoints are missing."""
-    models_dir = Path(config.models_dir)
-    required = [
-        models_dir / "stats_tool.pkl",
-        models_dir / "anomaly_tool.pkl",
-        models_dir / "classifier_tool.pkl",
-        models_dir / "api_tool.pkl",
-    ]
+def ensure_tools_trained() -> None:
+    pass
 
-    if all(path.exists() for path in required):
-        return
-
-    print("\nTool checkpoints missing. Training tools...")
-    train_and_save_tools(
-        X_train=X_train,
-        y_train=y_train,
-        X_test=X_test,
-        y_test=y_test,
-        output_dir=str(models_dir),
-        verbose=True,
-    )
-
-
-def prepare_data() -> Dict[str, np.ndarray]:
-    """Load and preprocess dataset."""
-    features, labels, device_ids = load_nbaiot_dataset()
-    split_data = preprocess_nbaiot_data((features, labels, device_ids))
-    return split_data
+def prepare_data() -> Dict[str, Any]:
+    from preprocessing.data_loader import get_client_dataloaders, get_num_features
+    # We will just fetch loaders directly in run_variant, 
+    # but we need num_features to build agents
+    return {"num_features": get_num_features()}
 
 
 def build_agents_for_variant(spec: VariantSpec) -> List[Any]:
     """Create agents and apply variant-specific toggles."""
-    agents = create_agents(num_agents=config.num_clients)
-
-    for agent in agents:
+    from agents.iot_agent import IoTAgent
+    from training.train_tools import load_trained_tools
+    
+    # Load tools ONCE and share among all agents
+    shared_tools = load_trained_tools()
+    
+    agents = []
+    for agent_id in range(1, config.num_clients + 1):
+        agent = IoTAgent(agent_id=agent_id)
+        for tool_id, tool in shared_tools.items():
+            agent.executor.register_tool(tool_id, tool)
+        
         agent.communicator.enabled = spec.use_communication
         if not spec.use_memory:
             agent.memory = NeutralMemory()
+        agents.append(agent)
 
     return agents
 
 
 def run_fedavg_rounds(
     agents: List[Any],
-    client_splits: Dict[int, Dict[str, np.ndarray]],
+    client_loaders: Dict[int, Any],
     num_rounds: int,
 ) -> None:
-    """Run simple FedAvg over agent tool-selector models."""
+    """Run simple FedAvg over agent tool-selector models using DataLoaders."""
     if not agents:
         return
 
@@ -173,20 +162,16 @@ def run_fedavg_rounds(
         # Local updates
         for agent in agents:
             client_id = agent.agent_id
-            if client_id not in client_splits:
+            if client_id not in client_loaders:
                 sample_counts.append(0)
                 continue
 
-            data = client_splits[client_id]
-            X_client = data["X"]
-            y_client = data["y"]
-            sample_counts.append(len(X_client))
+            train_loader = client_loaders[client_id]["train"]
+            sample_counts.append(len(train_loader.dataset))
 
             agent.local_train(
-                X_client,
-                y_client,
+                train_loader=train_loader,
                 epochs=config.local_epochs,
-                batch_size=config.batch_size,
                 verbose=False,
             )
 
@@ -304,35 +289,52 @@ def run_single_inference(
 
 def evaluate_variant(
     agents: List[Any],
-    X_test: np.ndarray,
-    y_test: np.ndarray,
+    global_test_loader: Any,
     spec: VariantSpec,
     max_eval_samples: int,
     communication_frequency: int,
 ) -> Dict[str, Any]:
-    """Evaluate one variant and compute required ablation metrics."""
-    n_samples = min(int(max_eval_samples), len(X_test))
-    y_true = y_test[:n_samples]
-    y_true_binary = (y_true > 0).astype(np.int64)
-    y_true_tools = generate_tool_labels_for_data(y_true, verbose=False)
-
+    """Evaluate one variant using a test DataLoader."""
     y_pred_binary: List[int] = []
     y_pred_tools: List[int] = []
     tools_used_counts: List[int] = []
+    
+    y_true_binary: List[int] = []
+    y_true_tools: List[int] = []
 
-    for idx in range(n_samples):
-        if spec.use_communication and communication_frequency > 0 and idx % communication_frequency == 0:
-            broadcast_peer_summaries(agents, timestamp=idx)
-
-        agent = agents[idx % len(agents)]
-        x_sample = X_test[idx : idx + 1]
-
-        inference = run_single_inference(agent, x_sample, spec)
-        prediction = int(inference["prediction"])
-
-        y_pred_binary.append(1 if prediction > 0 else 0)
-        y_pred_tools.append(int(inference["selected_tool"]))
-        tools_used_counts.append(int(inference["num_tools_used"]))
+    samples_processed = 0
+    
+    for batch_x, batch_y in global_test_loader:
+        if samples_processed >= max_eval_samples:
+            break
+            
+        batch_y_numpy = batch_y.numpy()
+        batch_x_numpy = batch_x.numpy()
+        batch_y_tools = generate_tool_labels_for_data(batch_y_numpy, verbose=False)
+        
+        for i in range(len(batch_x_numpy)):
+            if samples_processed >= max_eval_samples:
+                break
+                
+            # Track true labels per sample
+            y_true_binary.append(1 if batch_y_numpy[i] > 0 else 0)
+            y_true_tools.append(int(batch_y_tools[i]))
+                
+            idx = samples_processed
+            if spec.use_communication and communication_frequency > 0 and idx % communication_frequency == 0:
+                broadcast_peer_summaries(agents, timestamp=idx)
+    
+            agent = agents[idx % len(agents)]
+            x_sample = batch_x_numpy[i:i+1]
+    
+            inference = run_single_inference(agent, x_sample, spec)
+            prediction = int(inference["prediction"])
+    
+            y_pred_binary.append(1 if prediction > 0 else 0)
+            y_pred_tools.append(int(inference["selected_tool"]))
+            tools_used_counts.append(int(inference["num_tools_used"]))
+            
+            samples_processed += 1
 
     accuracy = accuracy_score(y_true_binary, y_pred_binary)
     f1 = f1_score(y_true_binary, y_pred_binary, average="binary", zero_division=0)
@@ -345,7 +347,7 @@ def evaluate_variant(
 
     return {
         "variant": spec.name,
-        "num_eval_samples": int(n_samples),
+        "num_eval_samples": samples_processed,
         "accuracy": float(accuracy),
         "f1_score": float(f1),
         "tool_selection_accuracy": float(tool_selection_accuracy),
@@ -357,45 +359,48 @@ def evaluate_variant(
 
 def run_variant(
     spec: VariantSpec,
-    data: Dict[str, np.ndarray],
+    data: Dict[str, Any],
     num_fl_rounds: int,
     max_eval_samples: int,
     communication_frequency: int,
 ) -> Dict[str, Any]:
-    """Train/evaluate one ablation variant."""
-    X_train = data["X_train"]
-    y_train = data["y_train"]
-    X_test = data["X_test"]
-    y_test = data["y_test"]
-
-    client_splits = create_client_splits(
-        X_train,
-        y_train,
-        device_ids=data.get("device_train"),
-        distribution="non_iid",
-        num_clients=config.num_clients,
-        alpha=0.1,
-    )
+    """Train/evaluate one ablation variant using DataLoaders."""
+    from preprocessing.data_loader import get_client_dataloaders, load_all_client_splits
+    from torch.utils.data import ConcatDataset, DataLoader
+    
+    # Setup DataLoaders for clients
+    client_loaders = {}
+    test_datasets = []
+    
+    client_ids = load_all_client_splits()
+    for cid in client_ids:
+        train_loader, val_loader, test_loader = get_client_dataloaders(
+            cid, batch_size=config.batch_size,
+            max_train_rows=10000, max_test_rows=2000,
+        )
+        client_loaders[int(cid.split("_")[1])] = {
+            "train": train_loader,
+            "val": val_loader,
+            "test": test_loader
+        }
+        test_datasets.append(test_loader.dataset)
+        
+    global_test_loader = DataLoader(ConcatDataset(test_datasets), batch_size=64, shuffle=False)
 
     agents = build_agents_for_variant(spec)
 
     if not spec.direct_classifier_baseline:
-        train_all_agents_local(
-            agents=agents,
-            client_splits=client_splits,
-            tool_labels={},
-            X_test=None,
-            y_test=None,
-            verbose=False,
-        )
+        # Pre-train locally
+        for agent in agents:
+            if agent.agent_id in client_loaders:
+                agent.local_train(train_loader=client_loaders[agent.agent_id]["train"], verbose=False)
 
         if spec.use_fl:
-            run_fedavg_rounds(agents, client_splits, num_rounds=num_fl_rounds)
+            run_fedavg_rounds(agents, client_loaders, num_rounds=num_fl_rounds)
 
     metrics = evaluate_variant(
         agents=agents,
-        X_test=X_test,
-        y_test=y_test,
+        global_test_loader=global_test_loader,
         spec=spec,
         max_eval_samples=max_eval_samples,
         communication_frequency=communication_frequency,
@@ -485,9 +490,9 @@ def run_ablation_experiments(
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
 
-    print("\nLoading and preprocessing data for ablation...")
+    print("\nLoading datasets for ablation...")
     data = prepare_data()
-    ensure_tools_trained(data["X_train"], data["y_train"], data["X_test"], data["y_test"])
+    ensure_tools_trained()
 
     results: List[Dict[str, Any]] = []
     for spec in get_variant_specs():

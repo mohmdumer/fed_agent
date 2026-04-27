@@ -31,6 +31,10 @@ def run_preprocessing_chunked():
         client_dir = by_device_dir / f"client_{device_id}"
         client_dir.mkdir(parents=True, exist_ok=True)
         
+        if (client_dir / "train.csv").exists() and (client_dir / "val.csv").exists() and (client_dir / "test.csv").exists():
+            logging.info(f"Final files for device {device_id} already exist. Skipping.")
+            continue
+        
         temp_train = client_dir / "temp_train.csv"
         temp_val = client_dir / "temp_val.csv"
         temp_test = client_dir / "temp_test.csv"

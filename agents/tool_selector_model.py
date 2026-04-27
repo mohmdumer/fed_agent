@@ -166,16 +166,7 @@ class ToolSelectorTrainer:
         train_loader: DataLoader,
         epoch: int = 0,
     ) -> Dict[str, float]:
-        """
-        Train for one epoch.
-        
-        Args:
-            train_loader: DataLoader with training data
-            epoch: Current epoch number
-        
-        Returns:
-            Dictionary with metrics
-        """
+        from preprocessing import generate_tool_labels_for_data
         self.model.train()
         
         total_loss = 0
@@ -184,11 +175,13 @@ class ToolSelectorTrainer:
         
         for batch_x, batch_y in train_loader:
             batch_x = batch_x.to(self.device)
-            batch_y = batch_y.to(self.device)
+            # Dynamically map raw labels to tool labels for this batch
+            batch_y_tools = generate_tool_labels_for_data(batch_y.cpu().numpy(), verbose=False)
+            batch_y_tools = torch.from_numpy(batch_y_tools).long().to(self.device)
             
             # Forward pass
             logits = self.model(batch_x)
-            loss = self.criterion(logits, batch_y)
+            loss = self.criterion(logits, batch_y_tools)
             
             # Backward pass
             self.optimizer.zero_grad()
@@ -198,11 +191,11 @@ class ToolSelectorTrainer:
             # Metrics
             total_loss += loss.item() * batch_x.size(0)
             predictions = torch.argmax(logits, dim=1)
-            total_correct += (predictions == batch_y).sum().item()
+            total_correct += (predictions == batch_y_tools).sum().item()
             total_samples += batch_x.size(0)
         
-        avg_loss = total_loss / total_samples
-        avg_accuracy = total_correct / total_samples
+        avg_loss = total_loss / total_samples if total_samples > 0 else 0
+        avg_accuracy = total_correct / total_samples if total_samples > 0 else 0
         
         return {
             'loss': avg_loss,
@@ -211,15 +204,7 @@ class ToolSelectorTrainer:
         }
     
     def evaluate(self, eval_loader: DataLoader) -> Dict[str, float]:
-        """
-        Evaluate model on data.
-        
-        Args:
-            eval_loader: DataLoader with evaluation data
-        
-        Returns:
-            Dictionary with metrics
-        """
+        from preprocessing import generate_tool_labels_for_data
         self.model.eval()
         
         total_loss = 0
@@ -229,18 +214,19 @@ class ToolSelectorTrainer:
         with torch.no_grad():
             for batch_x, batch_y in eval_loader:
                 batch_x = batch_x.to(self.device)
-                batch_y = batch_y.to(self.device)
+                batch_y_tools = generate_tool_labels_for_data(batch_y.cpu().numpy(), verbose=False)
+                batch_y_tools = torch.from_numpy(batch_y_tools).long().to(self.device)
                 
                 logits = self.model(batch_x)
-                loss = self.criterion(logits, batch_y)
+                loss = self.criterion(logits, batch_y_tools)
                 
                 total_loss += loss.item() * batch_x.size(0)
                 predictions = torch.argmax(logits, dim=1)
-                total_correct += (predictions == batch_y).sum().item()
+                total_correct += (predictions == batch_y_tools).sum().item()
                 total_samples += batch_x.size(0)
         
-        avg_loss = total_loss / total_samples
-        avg_accuracy = total_correct / total_samples
+        avg_loss = total_loss / total_samples if total_samples > 0 else 0
+        avg_accuracy = total_correct / total_samples if total_samples > 0 else 0
         
         return {
             'loss': avg_loss,
@@ -249,53 +235,34 @@ class ToolSelectorTrainer:
     
     def train(
         self,
-        X_train: np.ndarray,
-        y_train: np.ndarray,
-        X_val: Optional[np.ndarray] = None,
-        y_val: Optional[np.ndarray] = None,
+        train_loader: DataLoader,
+        val_loader: Optional[DataLoader] = None,
         epochs: int = 10,
-        batch_size: int = 32,
         verbose: bool = True,
+        patience: int = None,
+        min_delta: float = None,
     ) -> Dict[str, Any]:
-        """
-        Train model.
+        """Train with early stopping.
         
         Args:
-            X_train: Training features
-            y_train: Training labels (tool IDs)
-            X_val: Validation features (optional)
-            y_val: Validation labels (optional)
-            epochs: Number of epochs
-            batch_size: Batch size
+            train_loader: Training data loader
+            val_loader: Optional validation data loader
+            epochs: Maximum number of epochs
             verbose: Whether to print progress
+            patience: Epochs without improvement before stopping (from config if None)
+            min_delta: Minimum improvement threshold (from config if None)
         
         Returns:
-            Training results
+            Training results with history
         """
-        # Create data loaders
-        train_dataset = TensorDataset(
-            torch.from_numpy(X_train).float(),
-            torch.from_numpy(y_train).long(),
-        )
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=batch_size,
-            shuffle=True,
-        )
-        
-        if X_val is not None:
-            val_dataset = TensorDataset(
-                torch.from_numpy(X_val).float(),
-                torch.from_numpy(y_val).long(),
-            )
-            val_loader = DataLoader(
-                val_dataset,
-                batch_size=batch_size,
-            )
-        else:
-            val_loader = None
+        if patience is None:
+            patience = config.early_stopping_patience
+        if min_delta is None:
+            min_delta = config.early_stopping_min_delta
         
         best_val_accuracy = 0
+        best_train_loss = float('inf')
+        epochs_without_improvement = 0
         
         for epoch in range(epochs):
             # Train
@@ -324,14 +291,33 @@ class ToolSelectorTrainer:
                     print(f", val_acc={val_metrics['accuracy']:.4f}", end="")
                 print()
             
-            # Track best
-            if val_metrics:
-                if val_metrics['accuracy'] > best_val_accuracy:
+            # Early stopping logic
+            if val_loader and val_metrics:
+                # Monitor validation accuracy
+                if val_metrics['accuracy'] > best_val_accuracy + min_delta:
                     best_val_accuracy = val_metrics['accuracy']
+                    epochs_without_improvement = 0
+                else:
+                    epochs_without_improvement += 1
+            else:
+                # Monitor train loss when no validation set
+                if train_metrics['loss'] < best_train_loss - min_delta:
+                    best_train_loss = train_metrics['loss']
+                    epochs_without_improvement = 0
+                else:
+                    epochs_without_improvement += 1
+            
+            # Stop if patience exceeded
+            if epochs_without_improvement >= patience and epoch >= 10:
+                if verbose:
+                    print(f"Early stopping at epoch {epoch + 1}: No improvement for {patience} epochs")
+                break
         
         return {
             'status': 'trained',
-            'epochs': epochs,
+            'epochs': epoch + 1,
+            'max_epochs': epochs,
+            'early_stopped': epochs_without_improvement >= patience,
             'final_train_accuracy': train_metrics['accuracy'],
             'best_val_accuracy': best_val_accuracy,
             'history': self.training_history,

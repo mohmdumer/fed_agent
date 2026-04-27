@@ -178,7 +178,7 @@ class Config:
     @property
     def local_epochs(self) -> int:
         """Number of local training epochs per FL round."""
-        return self._get_int("LOCAL_EPOCHS", 5)
+        return self._get_int("LOCAL_EPOCHS", 100)
     
     @property
     def learning_rate(self) -> float:
@@ -189,6 +189,16 @@ class Config:
     def weight_decay(self) -> float:
         """Weight decay (L2 regularization)."""
         return self._get_float("WEIGHT_DECAY", 1e-5)
+    
+    @property
+    def early_stopping_patience(self) -> int:
+        """Number of epochs without improvement before early stopping."""
+        return self._get_int("EARLY_STOPPING_PATIENCE", 10)
+    
+    @property
+    def early_stopping_min_delta(self) -> float:
+        """Minimum improvement threshold for early stopping."""
+        return self._get_float("EARLY_STOPPING_MIN_DELTA", 0.0001)
     
     # ========================================================================
     # TOOL SELECTOR MODEL PARAMETERS

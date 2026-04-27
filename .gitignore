@@ -1,7 +1,8 @@
-# Dataset files
-data/
-*.csv
+# Dataset files (large, not tracked)
 *.zip
+data/
+data.zip
+Agent_Project_Dataset.zip
 
 # Checkpoints and logs
 checkpoints/
@@ -33,3 +34,5 @@ COMPLETION.txt
 MODULE_INVENTORY.txt
 PROJECT_SUMMARY.txt
 project_checklist.txt
+training_log.txt
+

@@ -28,7 +28,6 @@ from .generate_tool_labels import (
 )
 
 from .split_clients import (
-    ClientDataDistributor,
     create_client_splits,
 )
 
@@ -47,6 +46,5 @@ __all__ = [
     "save_tool_labels",
     "load_tool_labels",
     # Client splits
-    "ClientDataDistributor",
     "create_client_splits",
 ]

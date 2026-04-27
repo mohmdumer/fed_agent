@@ -76,25 +76,21 @@ class APITool(BaseTool):
         Returns:
             Dictionary with training results
         """
-        # Build knowledge base from training data
+        # Build knowledge base from training data (capped at cache_size)
         for i, (x, y) in enumerate(zip(X_train, y_train)):
             # Create a "fingerprint" as hash of features
             fingerprint = self._compute_fingerprint(x)
             
-            # Store in knowledge base
+            # Store in knowledge base (cap size to prevent OOM)
             if fingerprint not in self.knowledge_base:
+                if len(self.knowledge_base) >= self.cache_size:
+                    continue  # Skip new entries once full
                 self.knowledge_base[fingerprint] = {
                     'label': int(y),
                     'count': 1,
-                    'mean_features': x.copy(),
                 }
             else:
                 self.knowledge_base[fingerprint]['count'] += 1
-                # Update mean
-                old_mean = self.knowledge_base[fingerprint]['mean_features']
-                count = self.knowledge_base[fingerprint]['count']
-                self.knowledge_base[fingerprint]['mean_features'] = \
-                    (old_mean * (count - 1) + x) / count
         
         self.is_trained = True
         
