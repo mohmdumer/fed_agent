@@ -33,6 +33,7 @@ import pandas as pd
 from pathlib import Path
 import sys
 import os
+import json
 import argparse
 from sklearn.preprocessing import StandardScaler
 
@@ -203,8 +204,11 @@ def main():
     # Apply to training data
     for agent_id in client_splits:
         client_splits[agent_id]['X'] = scaler.transform(client_splits[agent_id]['X']).astype(np.float32)
+        # Also normalize each client's local test split
+        if 'X_test' in client_splits[agent_id]:
+            client_splits[agent_id]['X_test'] = scaler.transform(client_splits[agent_id]['X_test']).astype(np.float32)
     
-    # Apply to test data
+    # Apply to global test data
     X_test_global = scaler.transform(X_test_global).astype(np.float32)
     print("[OK] Data normalized: mean=0, std=1")
     
@@ -262,7 +266,7 @@ def main():
     print_phase(6, "PRE-FL EVALUATION")
     
     print("Evaluating agents before federated learning...")
-    pre_fl_results = evaluate_all_agents(agents, X_test_global, y_test_global, verbose=True)
+    pre_fl_results = evaluate_all_agents(agents, X_test_global, y_test_global, client_splits=client_splits, verbose=True)
     
     pre_fl_accuracy = pre_fl_results['mean_accuracy']
     pre_fl_f1 = pre_fl_results['mean_f1_score']
@@ -284,14 +288,23 @@ def main():
     
     fl_history = {
         'round_accuracies': [],
+        'round_eval_accuracies': [],
+        'round_eval_f1s': [],
         'aggregated_models': [],
+        'per_agent_accuracies': [],
+        'tool_selection_entropy': [],
+        'escalation_frequency': [],
     }
     
     for fl_round in range(config.num_rounds):
         round_results = {}
+        round_tool_selections = {i: [] for i in range(4)}  # Track tool selections per tool
+        round_escalations = 0
         
         # Phase 7a: Local training with component activation
         round_accuracies = []
+        per_agent_round_acc = {}
+        
         for agent in agents:
             client_id = agent.agent_id
             if client_id not in client_splits:
@@ -300,6 +313,9 @@ def main():
             data = client_splits[client_id]
             X_client = data['X']
             y_client = data['y']
+            
+            # Track tool selections before training
+            original_num_predictions = 0
             
             # Train locally (now uses Planner/Memory internally)
             train_results = agent.local_train(
@@ -312,24 +328,83 @@ def main():
             accuracy = train_results.get('final_train_accuracy', 0)
             round_accuracies.append(accuracy)
             round_results[client_id] = accuracy
+            per_agent_round_acc[client_id] = accuracy
         
         mean_round_acc = np.mean(round_accuracies) if round_accuracies else 0
         
         if (fl_round + 1) % max(1, config.num_rounds // 10) == 0 or fl_round == 0:
             print(f"Round {fl_round + 1:3d}/{config.num_rounds}: "
-                  f"Local accuracy={mean_round_acc:.4f}", flush=True)
+                  f"Local accuracy={mean_round_acc:.4f} "
+                  f"(tool metrics calculated during evaluation)", flush=True)
+        
+        # Phase 7b: Evaluate on test set BEFORE aggregation
+        test_results_before_agg = evaluate_all_agents(agents, X_test_global, y_test_global, client_splits=client_splits, verbose=False)
+        
+        # Extract per-agent F1 scores from results
+        per_agent_f1s = {}
+        for agent_id, metrics in test_results_before_agg.get('per_agent', {}).items():
+            per_agent_f1s[agent_id] = metrics['f1_score']
+        
+        # Calculate tool metrics AFTER evaluation (when tools were actually used)
+        round_tool_selections = [[], [], [], []]  # 4 tools
+        round_escalations = 0.0
+        
+        for agent in agents:
+            # Count tool usage from memory (populated during evaluation)
+            for tool_id in range(4):
+                count = agent.memory.tool_usage_counts.get(tool_id, 0)
+                round_tool_selections[tool_id].append(count)
+            
+            # Count escalations (multiple tools used)
+            if agent.memory.decision_history:
+                escalation_rate = sum(1 for decision in list(agent.memory.decision_history) 
+                                     if len(decision.get('execution_order', [])) > 1) / len(agent.memory.decision_history)
+            else:
+                escalation_rate = 0.0
+            round_escalations += escalation_rate
+        
+        # Calculate entropy from tool selection distribution
+        total_tool_usage = sum(sum(v) for v in round_tool_selections)
+        tool_entropy = 0.0
+        if total_tool_usage > 0:
+            for tool_id in range(4):
+                total_for_tool = sum(round_tool_selections[tool_id])
+                if total_for_tool > 0:
+                    p = total_for_tool / total_tool_usage
+                    tool_entropy -= p * np.log2(p + 1e-10)
+        
+        mean_escalation_freq = round_escalations / len(agents) if agents else 0.0
         
         # Log to results manager
-        per_agent_accs = {k: v for k, v in round_results.items()}
+        per_agent_accs = {k: v for k, v in per_agent_round_acc.items()}
         results_manager.add_fl_round_metrics(
             round_num=fl_round + 1,
             accuracy=mean_round_acc,
-            f1_score=0.0,  # Placeholder
+            f1_score=test_results_before_agg.get('mean_f1_score', 0.0),
             per_agent_accuracies=per_agent_accs,
-            per_agent_f1s={},
+            per_agent_f1s=per_agent_f1s,
         )
         
-        # Phase 7b: Weight aggregation (FedAvg)
+        # Print metrics with tool stats
+        if (fl_round + 1) % max(1, config.num_rounds // 10) == 0 or fl_round == 0:
+            print(f"Round {fl_round + 1:3d}/{config.num_rounds}: "
+                  f"Local acc={mean_round_acc:.4f}, "
+                  f"Entropy={tool_entropy:.3f}, "
+                  f"Escalation={mean_escalation_freq:.3f}", flush=True)
+        
+        # Phase 7c: Inter-agent communication
+        # Each agent broadcasts its memory summary; peers receive and blend.
+        if config.enable_agent_communication and (fl_round + 1) % config.communication_frequency == 0:
+            summaries = []
+            for agent in agents:
+                summary = agent.communicate(timestamp=fl_round + 1)
+                summaries.append(summary)
+            for agent in agents:
+                for summary in summaries:
+                    if summary.agent_id != agent.agent_id:
+                        agent.receive_communication(summary)
+
+        # Phase 7d: Weight aggregation (FedAvg)
         all_weights = [agent.get_model_weights() for agent in agents]
         sample_counts = [len(client_splits[agent.agent_id]['X']) for agent in agents]
         total_samples = sum(sample_counts)
@@ -351,7 +426,20 @@ def main():
         for agent in agents:
             agent.set_model_weights(aggregated_weights)
         
+        # Evaluate AFTER aggregation
+        test_results_after_agg = evaluate_all_agents(agents, X_test_global, y_test_global, client_splits=client_splits, verbose=False)
+        
+        # Extract per-agent accuracies from results
+        per_agent_accs_dict = {}
+        for agent_id, metrics in test_results_after_agg.get('per_agent', {}).items():
+            per_agent_accs_dict[agent_id] = metrics['accuracy']
+        
         fl_history['round_accuracies'].append(mean_round_acc)
+        fl_history['round_eval_accuracies'].append(test_results_after_agg['mean_accuracy'])
+        fl_history['round_eval_f1s'].append(test_results_after_agg.get('mean_f1_score', 0.0))
+        fl_history['per_agent_accuracies'].append(per_agent_accs_dict)
+        fl_history['tool_selection_entropy'].append(tool_entropy)
+        fl_history['escalation_frequency'].append(mean_escalation_freq)
     
     print(f"\n[OK] Federated Learning Complete ({config.num_rounds} rounds)")
     
@@ -361,13 +449,36 @@ def main():
     print_phase(8, "POST-FL EVALUATION")
     
     print("Evaluating agents after federated learning...")
-    post_fl_results = evaluate_all_agents(agents, X_test_global, y_test_global, verbose=True)
+    post_fl_results = evaluate_all_agents(agents, X_test_global, y_test_global, client_splits=client_splits, verbose=True)
     
     post_fl_accuracy = post_fl_results['mean_accuracy']
     post_fl_f1 = post_fl_results['mean_f1_score']
     
     # Save post-FL metrics
     results_manager.save_post_fl_metrics(post_fl_results)
+    
+    # Capture agent decision logs and memory snapshots
+    agent_decisions_log = []
+    for agent in agents:
+        agent_log = {
+            'agent_id': agent.agent_id,
+            'tool_usage_counts': dict(agent.memory.tool_usage_counts),
+            'tool_success_rates': agent.memory.get_tool_success_rates(),
+            'tool_confidence_avg': {
+                tool_id: (agent.memory.tool_confidence_sum.get(tool_id, 0) / 
+                         max(1, agent.memory.tool_usage_counts.get(tool_id, 1)))
+                for tool_id in range(4)
+            },
+            'total_observations': agent.memory.total_observations,
+            'anomaly_rate': agent.memory.anomaly_count / max(1, agent.memory.total_observations),
+            'recent_decisions': [dict(d) for d in list(agent.memory.decision_history)[-10:]],  # Last 10 decisions
+        }
+        agent_decisions_log.append(agent_log)
+    
+    # Save agent decisions to JSON
+    decisions_file = results_manager.get_run_directory() / "agent_decisions.json"
+    with open(decisions_file, 'w') as f:
+        json.dump(agent_decisions_log, f, indent=2)
     
     # ========================================================================
     # PHASE 9: RESULTS ANALYSIS
@@ -402,10 +513,19 @@ def main():
     print("="*70)
     
     # Show FL convergence
-    print(f"\nFL Convergence Trajectory ({config.num_rounds} rounds):")
-    for round_idx, acc in enumerate(fl_history['round_accuracies']):
-        if round_idx % max(1, config.num_rounds // 10) == 0 or round_idx == 0:
-            print(f"  Round {round_idx + 1:3d}: {acc:.4f}")
+    print(f"\nFL CONVERGENCE TRAJECTORY ({config.num_rounds} rounds):")
+    print(f"{'Round':<8} {'Train Acc':<12} {'Test Acc':<12} {'Test F1':<12} {'Tool Entropy':<14} {'Escalation %':<12}")
+    print("-" * 80)
+    for round_idx in range(len(fl_history['round_accuracies'])):
+        if (round_idx % max(1, config.num_rounds // 10) == 0 or 
+            round_idx == len(fl_history['round_accuracies']) - 1 or 
+            round_idx == 0):
+            train_acc = fl_history['round_accuracies'][round_idx]
+            test_acc = fl_history['round_eval_accuracies'][round_idx]
+            test_f1 = fl_history['round_eval_f1s'][round_idx]
+            tool_entropy = fl_history['tool_selection_entropy'][round_idx]
+            escalation = fl_history['escalation_frequency'][round_idx] * 100
+            print(f"{round_idx + 1:<8} {train_acc:<12.4f} {test_acc:<12.4f} {test_f1:<12.4f} {tool_entropy:<14.3f} {escalation:<12.1f}%")
     
     # ========================================================================
     # PHASE 10: RESULTS PERSISTENCE
@@ -437,11 +557,17 @@ def main():
     print("\nAgent Memory & Communication:")
     for agent in agents:
         summary = agent.get_summary()
+        mem = agent.memory
+        comm = agent.communicator.get_stats()
+        sr = mem.get_tool_success_rates()
         print(f"\n  Agent {agent.agent_id}:")
         print(f"    Memory experiences: {summary['memory_size']}")
+        print(f"    Total observations: {mem.total_observations}")
         print(f"    Training history: {summary['training_history_len']} epochs")
-        print(f"    Tool usage tracking: Active")
-        print(f"    Peer communication: {'Enabled' if agent.communicator.enabled else 'Disabled'}")
+        print(f"    Tool success rates: [{sr[0]:.2f}, {sr[1]:.2f}, {sr[2]:.2f}, {sr[3]:.2f}]")
+        print(f"    Mean confidence: {mem.get_mean_confidence():.3f}")
+        print(f"    Anomaly rate: {mem.get_anomaly_rate():.3f}")
+        print(f"    Peer communication: {comm['messages_sent']} sent, {comm['messages_received']} received")
     
     print("\n" + "="*70)
     print("EXECUTION COMPLETE")

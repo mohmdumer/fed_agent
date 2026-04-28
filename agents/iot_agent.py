@@ -134,6 +134,10 @@ class IoTAgent:
             if X_tensor.ndim == 1:
                 X_tensor = X_tensor.unsqueeze(0)
             
+            # Move tensor to same device as model
+            device = next(self.model.parameters()).device
+            X_tensor = X_tensor.to(device)
+            
             logits, probabilities = self.model.forward_with_probabilities(X_tensor)
             probabilities = probabilities.cpu().numpy()
 

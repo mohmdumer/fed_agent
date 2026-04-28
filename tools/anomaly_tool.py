@@ -73,7 +73,7 @@ class AnomalyDetectorTool(BaseTool):
             contamination=self.contamination,
             n_estimators=self.n_estimators,
             random_state=42,
-            n_jobs=-1,
+            n_jobs=1,
         )
         
         # Fit on all data (unsupervised)

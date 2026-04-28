@@ -22,6 +22,7 @@ Features:
 from typing import Dict, List, Any, Optional
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, confusion_matrix
+import torch
 from agents import IoTAgent
 from preprocessing import generate_tool_labels_for_data
 
@@ -94,41 +95,146 @@ def evaluate_all_agents(
     agents: List[IoTAgent],
     X_test: np.ndarray,
     y_test: np.ndarray,
+    client_splits: Optional[Dict[int, Dict[str, np.ndarray]]] = None,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """
-    Evaluate all agents.
-    
+    Evaluate all agents using their full decision pipeline.
+
+    Each agent is evaluated on its **own local test split** when available,
+    falling back to the global test set otherwise.  A representative subset
+    of samples is run through the full ``process()`` pipeline so that
+    Memory, Planner, Executor, and Communicator are all exercised and their
+    statistics (tool_success_rates, confidence averages, observations, etc.)
+    are populated with real data — including ground-truth correctness.
+
     Args:
-        agents: List of agents
-        X_test: Test features
-        y_test: Test labels
-        verbose: Whether to print progress
-    
+        agents: List of agents.
+        X_test: Global test features (fallback).
+        y_test: Global test labels  (fallback).
+        client_splits: Optional per-agent data dict with 'X_test'/'y_test'.
+        verbose: Whether to print progress.
+
     Returns:
-        Aggregated evaluation results
+        Aggregated evaluation results.
     """
     if verbose:
         print("\n" + "="*60)
         print("EVALUATION")
         print("="*60)
-    
+
     results = {}
     accuracies = []
     f1_scores = []
-    
+
     for agent in agents:
-        agent_results = evaluate_agent_tool_selection(agent, X_test, y_test, verbose=False)
+        # ----- select per-agent test data if available -----
+        if (
+            client_splits is not None
+            and agent.agent_id in client_splits
+            and 'X_test' in client_splits[agent.agent_id]
+        ):
+            X_eval = client_splits[agent.agent_id]['X_test']
+            y_eval = client_splits[agent.agent_id]['y_test']
+        else:
+            X_eval = X_test
+            y_eval = y_test
+
+        y_eval_tools = generate_tool_labels_for_data(y_eval, verbose=False)
+
+        # ----- reset memory for fresh evaluation stats -----
+        agent.memory.clear()
+
+        # ----- fast batch prediction for final accuracy/F1 -----
+        predictions, probabilities = agent.trainer.predict(X_eval)
+        predictions = np.array(predictions)
+
+        # ----- Fix E: Warm-start memory so planner doesn't get cold-start defaults -----
+        # Seed confidence and anomaly buffers with batch prediction stats.
+        # This prevents the planner from seeing recent_confidence=0.5
+        # (which always triggers escalation/API gates).
+        warmup_size = min(50, len(X_eval))
+        for i in range(warmup_size):
+            conf = float(np.max(probabilities[i]))
+            agent.memory.recent_confidence_values.append(conf)
+            # Anomaly score: prediction > 0 means anomaly/attack
+            agent.memory.recent_anomaly_scores.append(1.0 if predictions[i] > 0 else 0.0)
+
+        # ----- run full agentic pipeline on a subset -----
+        # This populates memory (tool usage, success rates, confidence,
+        # anomaly scores, decision history) with real observations.
+        process_limit = min(200, len(X_eval))
+        indices = np.random.choice(len(X_eval), size=process_limit, replace=False)
+
+        for idx in indices:
+            sample = X_eval[idx]
+            true_tool = int(y_eval_tools[idx])
+
+            # Full perceive → decide → plan → act → fuse cycle
+            outcome = agent.process(sample)
+
+            # Record observation **with ground truth** so memory.store()
+            # updates tool_success_counts / confidence_avg / total_observations.
+            final = outcome.get('final_decision', {})
+            pred_tool = int(agent._to_scalar(final.get('prediction', 0), default=0))
+            confidence = float(agent._to_scalar(final.get('confidence', 0.5), default=0.5))
+            source_tool = final.get('source_tool')
+            used_tool = source_tool if source_tool is not None else (
+                outcome['execution_order'][-1] if outcome.get('execution_order') else 0
+            )
+
+            agent.memory.store(
+                tool_id=int(used_tool),
+                input_features=sample,
+                output=pred_tool,
+                confidence=confidence,
+                is_correct=(pred_tool == true_tool),
+            )
+
+        # ----- per-tool accuracy on full eval set -----
+        per_tool_metrics = {}
+        for tool_id in range(4):
+            tool_mask = y_eval_tools == tool_id
+            if np.sum(tool_mask) == 0:
+                continue
+            per_tool_metrics[tool_id] = {
+                'samples': int(np.sum(tool_mask)),
+                'accuracy': float(accuracy_score(
+                    y_eval_tools[tool_mask], predictions[tool_mask]
+                )),
+            }
+
+        # ----- overall metrics -----
+        accuracy = accuracy_score(y_eval_tools, predictions)
+        f1 = f1_score(y_eval_tools, predictions, average='weighted', zero_division=0)
+        cm = confusion_matrix(y_eval_tools, predictions)
+
+        agent_results = {
+            'accuracy': float(accuracy),
+            'f1_score': float(f1),
+            'per_tool_metrics': per_tool_metrics,
+            'confusion_matrix': cm.tolist(),
+            'memory_stats': {
+                'total_observations': agent.memory.total_observations,
+                'tool_success_rates': agent.memory.get_tool_success_rates(),
+                'anomaly_rate': agent.memory.get_anomaly_rate(),
+                'mean_confidence': agent.memory.get_mean_confidence(),
+            },
+        }
+
         results[agent.agent_id] = agent_results
-        accuracies.append(agent_results['accuracy'])
-        f1_scores.append(agent_results['f1_score'])
-        
+        accuracies.append(accuracy)
+        f1_scores.append(f1)
+
         if verbose:
-            print(f"  Agent {agent.agent_id}: "
-                  f"Accuracy={agent_results['accuracy']:.4f}, "
-                  f"F1={agent_results['f1_score']:.4f}")
-    
-    # Aggregate
+            sr = agent.memory.get_tool_success_rates()
+            print(
+                f"  Agent {agent.agent_id}: "
+                f"Accuracy={accuracy:.4f}, F1={f1:.4f}, "
+                f"ToolReliability=[{sr[0]:.2f},{sr[1]:.2f},{sr[2]:.2f},{sr[3]:.2f}]"
+            )
+
+    # ----- aggregate -----
     return {
         'per_agent': results,
         'mean_accuracy': float(np.mean(accuracies)),

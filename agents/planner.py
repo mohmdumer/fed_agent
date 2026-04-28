@@ -112,7 +112,12 @@ class AgentPlanner:
         )
 
         primary_tool = int(np.argmax(adjusted_scores))
-        primary_confidence = float(adjusted_scores[primary_tool])
+        # Fix B: Use raw model max probability for confidence checks.
+        # The blended scores are used for tool ordering, but the model's
+        # actual belief (before reliability blending) drives threshold
+        # decisions so a confident model doesn't get falsely penalized.
+        raw_max_confidence = float(np.max(probabilities))
+        primary_confidence = raw_max_confidence
         sorted_scores = np.sort(adjusted_scores)
         top2_margin = float(sorted_scores[-1] - sorted_scores[-2])
 
@@ -128,7 +133,7 @@ class AgentPlanner:
 
         requires_escalation = (
             suspicion_score >= self.escalation_threshold
-            or primary_confidence < self.confidence_threshold
+            and primary_confidence < self.confidence_threshold
         )
 
         if requires_escalation and len(steps) < self.max_steps:
@@ -152,10 +157,11 @@ class AgentPlanner:
             self._append_step(steps, TOOL_CLASSIFIER)
             rationale.append("escalate_to_classifier")
 
+        # Fix C: Require multiple uncertainty signals to agree (AND)
+        # before invoking the expensive API tool.
         api_should_run = (
             uncertainty_score >= self.api_uncertainty_threshold
-            or top2_margin < self.uncertainty_margin
-            or memory_snapshot["recent_confidence"] < self.confidence_threshold
+            and top2_margin < self.uncertainty_margin
         )
         if api_should_run and len(steps) < self.max_steps:
             self._append_step(steps, TOOL_API)
@@ -353,14 +359,18 @@ class AgentPlanner:
         adjusted_scores: np.ndarray,
         memory_snapshot: Dict[str, Any],
     ) -> float:
-        """Compute a risk score that drives escalation beyond stats."""
-        anomaly_mass = float(
-            adjusted_scores[TOOL_ANOMALY]
-            + adjusted_scores[TOOL_CLASSIFIER]
-            + adjusted_scores[TOOL_API]
+        """Compute a risk score that drives escalation beyond stats.
+
+        Fix A: Only anomaly-detection tools (anomaly + API) contribute to
+        the anomaly mass.  The classifier probability is a *classification*
+        signal, not a risk signal, and including it inflated the score to
+        >0.5 on virtually every sample.
+        """
+        anomaly_signal = float(
+            adjusted_scores[TOOL_ANOMALY] + adjusted_scores[TOOL_API]
         )
         memory_anomaly_rate = float(memory_snapshot["anomaly_rate"])
-        return float(0.65 * anomaly_mass + 0.35 * memory_anomaly_rate)
+        return float(0.50 * anomaly_signal + 0.50 * memory_anomaly_rate)
 
     def _compute_uncertainty_score(
         self,

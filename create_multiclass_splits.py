@@ -14,7 +14,7 @@ def create_multiclass_splits(output_dir='data/splits/multiclass', n_clients=9, s
     """
     Load sample of raw data files, combine by class, and distribute to clients with stratification.
     """
-    raw_dir = Path('data/raw')
+    raw_dir = Path(__file__).parent / 'nbaiot-dataset'
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
     

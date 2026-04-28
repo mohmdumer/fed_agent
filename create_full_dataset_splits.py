@@ -112,7 +112,7 @@ def load_and_split_client_files(
     client_files: list,
     output_dir: Path,
     client_id: int,
-    sample_per_file: int = 5000,
+    sample_per_file: int = None,
 ) -> None:
     """
     Load files for a client, combine, split, and save.
@@ -121,7 +121,7 @@ def load_and_split_client_files(
         client_files: List of file paths for this client
         output_dir: Output directory for this client
         client_id: Client ID (for progress tracking)
-        sample_per_file: Max samples to load per file
+        sample_per_file: Max samples to load per file (None for full data)
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     
@@ -129,6 +129,7 @@ def load_and_split_client_files(
     dfs = []
     for file_path in client_files:
         try:
+            # Removed nrows limit to load full data
             df = pd.read_csv(file_path, nrows=sample_per_file)
             
             # Determine label
@@ -142,7 +143,7 @@ def load_and_split_client_files(
             else:
                 continue
             
-            df['label'] = label
+            df = pd.concat([df, pd.Series(label, index=df.index, name='label', dtype=np.float32)], axis=1)
             dfs.append(df)
         except Exception as e:
             print(f"  WARNING: Could not load {file_path.name}: {e}")
@@ -158,6 +159,8 @@ def load_and_split_client_files(
     y = client_df['label'].values
     
     # Stratified split: 70% train, 15% val, 15% test
+    # Using a smaller sample for the local split if memory is tight, 
+    # but for "Full" we try to keep it all.
     X_temp, X_test, y_temp, y_test = train_test_split(
         X, y, test_size=0.15, random_state=42, stratify=y
     )
@@ -184,18 +187,18 @@ def load_and_split_client_files(
     test_df['label'] = y_test
     test_df.to_csv(output_dir / 'test.csv', index=False)
     
-    print(f"  Client {client_id}: train={len(X_train):5,d}, val={len(X_val):5,d}, test={len(X_test):5,d}")
+    print(f"  Client {client_id}: train={len(X_train):7,d}, val={len(X_val):7,d}, test={len(X_test):7,d}")
 
 
 def main():
     """Main execution."""
     print("\n" + "="*70)
-    print("FULL-DATASET SPLIT GENERATOR (File-Level Distribution)")
+    print("FULL-DATASET SPLIT GENERATOR (Total Data Mode)")
     print("="*70 + "\n")
     
     # Paths
     base_dir = Path(__file__).parent
-    raw_dir = base_dir / "data/raw"
+    raw_dir = base_dir / "nbaiot-dataset"
     
     if not raw_dir.exists():
         print(f"ERROR: Raw data directory not found: {raw_dir}")
@@ -215,17 +218,21 @@ def main():
     
     # Create splits directory
     splits_dir = base_dir / "data/splits/full_dataset"
+    if splits_dir.exists():
+        import shutil
+        print(f"Cleaning existing splits in {splits_dir}...")
+        shutil.rmtree(splits_dir)
     splits_dir.mkdir(parents=True, exist_ok=True)
     
     # Process each client
-    print("Creating train/val/test splits per client...\n")
+    print("Creating train/val/test splits per client (loading full CSVs)...\n")
     for client_id in range(9):
         client_dir = splits_dir / f"client_{client_id + 1}"
         load_and_split_client_files(
             client_files[client_id],
             client_dir,
             client_id + 1,
-            sample_per_file=5000,
+            sample_per_file=None,
         )
     
     print()

@@ -91,7 +91,7 @@ class Config:
     @property
     def data_raw_path(self) -> str:
         """Path to raw data directory."""
-        return self._get_str("DATA_RAW_PATH", "./data/raw")
+        return self._get_str("DATA_RAW_PATH", "./nbaiot-dataset")
     
     @property
     def data_processed_path(self) -> str:

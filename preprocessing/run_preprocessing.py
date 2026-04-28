@@ -10,8 +10,10 @@ import gc
 logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
 
 def run_preprocessing_chunked():
-    base_dir = Path(r"h:\MS\sem_4\Agentic_AI\assignments\Agent_PPr_Imp\data")
-    raw_dir = base_dir / "raw"
+    # Use project root directory for data storage
+    project_root = Path(__file__).parent.parent
+    base_dir = project_root / "data"
+    raw_dir = project_root / "nbaiot-dataset"  # Point to existing dataset directory
     splits_dir = base_dir / "Splits"
     by_device_dir = splits_dir / "by_device"
     
@@ -61,7 +63,8 @@ def run_preprocessing_chunked():
             
             try:
                 for chunk in pd.read_csv(csv_file, chunksize=chunk_size, dtype=np.float32):
-                    chunk['label'] = label
+                    # Add label using pd.concat to avoid DataFrame fragmentation
+                    chunk = pd.concat([chunk, pd.Series(label, index=chunk.index, name='label', dtype=np.float32)], axis=1)
                     
                     # Clean chunk
                     chunk.replace([np.inf, -np.inf], np.nan, inplace=True)
@@ -85,18 +88,15 @@ def run_preprocessing_chunked():
                     scaler.partial_fit(X_train)
                     
                     # Save temporary unscaled splits
-                    train_unscaled = X_train.copy()
-                    train_unscaled['label'] = y_train
+                    train_unscaled = pd.concat([X_train.copy(), pd.Series(y_train, name='label', dtype=np.float32)], axis=1)
                     train_unscaled.to_csv(temp_train, mode='a', index=False, header=not header_written['train'])
                     header_written['train'] = True
                     
-                    val_unscaled = X_val.copy()
-                    val_unscaled['label'] = y_val
+                    val_unscaled = pd.concat([X_val.copy(), pd.Series(y_val, name='label', dtype=np.float32)], axis=1)
                     val_unscaled.to_csv(temp_val, mode='a', index=False, header=not header_written['val'])
                     header_written['val'] = True
                     
-                    test_unscaled = X_test.copy()
-                    test_unscaled['label'] = y_test
+                    test_unscaled = pd.concat([X_test.copy(), pd.Series(y_test, name='label', dtype=np.float32)], axis=1)
                     test_unscaled.to_csv(temp_test, mode='a', index=False, header=not header_written['test'])
                     header_written['test'] = True
                     
@@ -126,7 +126,7 @@ def run_preprocessing_chunked():
                 
                 X_scaled = scaler.transform(X)
                 df_scaled = pd.DataFrame(X_scaled, columns=X.columns)
-                df_scaled['label'] = y.values.astype(int)
+                df_scaled = pd.concat([df_scaled, pd.Series(y.values.astype(int), name='label')], axis=1)
                 
                 df_scaled.to_csv(final_file, mode='a', index=False, header=not header_written_final)
                 header_written_final = True

@@ -81,7 +81,7 @@ class ClassifierTool(BaseTool):
             n_estimators=self.n_estimators,
             max_depth=self.max_depth,
             random_state=42,
-            n_jobs=-1,
+            n_jobs=1,
             min_samples_split=5,
             min_samples_leaf=2,
         )
