@@ -98,6 +98,12 @@ def main():
         default=True,
         help="Whether to save results to JSON/CSV"
     )
+    parser.add_argument(
+        "--sample",
+        type=float,
+        default=None,
+        help="Amount of data to sample (e.g. 0.20 for 20%, or 200 for 200 records)"
+    )
     args = parser.parse_args()
     
     # Initialize results manager
@@ -160,12 +166,30 @@ def main():
         print(f"  Loading Agent {agent_id}...", end=" ", flush=True)
         
         # Load training data
-        train_df = pd.read_csv(train_file, nrows=load_limit)
+        if args.sample is not None:
+            train_df = pd.read_csv(train_file)
+            if args.sample < 1.0:
+                train_df = train_df.sample(frac=args.sample, random_state=config.seed)
+            else:
+                n_samples = min(int(args.sample), len(train_df))
+                train_df = train_df.sample(n=n_samples, random_state=config.seed)
+        else:
+            train_df = pd.read_csv(train_file, nrows=load_limit)
+            
         X_train = train_df.drop(columns=['label']).values.astype(np.float32)
         y_train = train_df['label'].values
         
         # Load test data
-        test_df = pd.read_csv(test_file, nrows=load_limit)
+        if args.sample is not None:
+            test_df = pd.read_csv(test_file)
+            if args.sample < 1.0:
+                test_df = test_df.sample(frac=args.sample, random_state=config.seed)
+            else:
+                n_samples = min(int(args.sample), len(test_df))
+                test_df = test_df.sample(n=n_samples, random_state=config.seed)
+        else:
+            test_df = pd.read_csv(test_file, nrows=load_limit)
+            
         X_test = test_df.drop(columns=['label']).values.astype(np.float32)
         y_test = test_df['label'].values
         
